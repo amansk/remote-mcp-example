@@ -1,6 +1,10 @@
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
+const { Server: MCPServer } = require('@modelcontextprotocol/sdk/server');
+const path = require('path');
+const { StreamableHTTPServerTransport } = require(path.join(__dirname, 'node_modules/@modelcontextprotocol/sdk/dist/cjs/server/streamableHttp.js'));
+const { ListToolsRequestSchema, CallToolRequestSchema } = require(path.join(__dirname, 'node_modules/@modelcontextprotocol/sdk/dist/cjs/types.js'));
 
 const app = express();
 app.use(cors({
@@ -88,9 +92,71 @@ const MOCK_TOOLS = [
     }
 ];
 
+// Create the actual MCP server using the SDK
+const mcpServer = new MCPServer(
+    {
+        name: MOCK_MCP_SERVER_INFO.name,
+        version: MOCK_MCP_SERVER_INFO.version
+    },
+    {
+        capabilities: {
+            tools: {}
+        }
+    }
+);
+
+// Map to store StreamableHTTPServerTransport instances by session ID
+const mcpTransports = new Map();
+
+// Setup handlers once
+let handlersSetup = false;
+const setupHandlers = () => {
+    if (handlersSetup) return; // Only setup once
+    handlersSetup = true;
+    
+    // Register tools/list handler
+    mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
+        return {
+            tools: MOCK_TOOLS
+        };
+    });
+
+    // Handle tool calls
+    mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const { name, arguments: args } = request.params;
+        
+        switch(name) {
+            case 'test_tool':
+                return {
+                    content: [{
+                        type: 'text',
+                        text: `Test tool response: ${args?.message || 'OK'}`
+                    }]
+                };
+            case 'get_time':
+                const tz = args?.timezone || 'UTC';
+                return {
+                    content: [{
+                        type: 'text',
+                        text: `Current time: ${new Date().toLocaleString('en-US', { timeZone: tz })}`
+                    }]
+                };
+            case 'echo':
+                return {
+                    content: [{
+                        type: 'text',
+                        text: args?.text || ''
+                    }]
+                };
+            default:
+                throw new Error(`Unknown tool: ${name}`);
+        }
+    });
+};
+
 console.log('🚀 Claude OAuth Test MCP Server Starting...');
 console.log('📋 Using API Key:', FIXED_API_KEY.substring(0, 20) + '...');
-console.log('🧪 Mock MCP Server with test_tool');
+console.log('🧪 Mock MCP Server with SDK transport');
 
 // Generate short user code with better uniqueness
 function generateUserCode() {
@@ -1378,7 +1444,8 @@ app.get('/sse', async (req, res) => {
     
     // CRITICAL FIX: Send full URL as plain string, not relative path or JSON!
     // Claude Desktop expects the complete URL, not a relative path
-    const baseUrl = getBaseUrl(req);
+    const protocol = req.get('host').includes('railway.app') ? 'https' : req.protocol;
+    const baseUrl = protocol + '://' + req.get('host');
     const endpointUrl = `${baseUrl}/messages?sessionId=${sessionId}`;
     
     // Send plain URL string in endpoint event (NOT JSON!)
@@ -1398,7 +1465,7 @@ app.get('/sse', async (req, res) => {
             sseSessions.delete(sessionId);
             try { res.end(); } catch {}
         }
-    }, 15000);
+    }, 30000);
     
     // Cleanup on close
     req.on('close', () => {
@@ -1409,167 +1476,98 @@ app.get('/sse', async (req, res) => {
 });
 
 // MCP streaming HTTP endpoint - handles both POST and GET with content negotiation  
+// MCP endpoint using SDK StreamableHTTPServerTransport
 app.all('/mcp', async (req, res) => {
     const token = req.headers.authorization?.replace('Bearer ', '');
-    const sessionId = req.query.sessionId;
+    const sessionId = req.headers['mcp-session-id'];
+    
     console.log('🔌 MCP endpoint request');
     console.log('   Method:', req.method);
-    console.log('   Accept:', req.headers.accept);
-    console.log('   sessionId:', sessionId || '(none)');
-    console.log('   Body method:', req.body?.method);
+    console.log('   Session ID:', sessionId || '(none)');
+    console.log('   Body:', req.body ? JSON.stringify(req.body).substring(0, 100) : 'none');
     console.log('   Token:', token ? token.substring(0, 20) + '...' : 'None');
     
-    // Check token
-    if (!token) {
-        console.log('❌ No token provided');
-        return res.status(401).json({
-            jsonrpc: '2.0',
-            error: { code: -32001, message: 'Unauthorized - no token' },
-            id: req.body?.id || null
-        });
-    }
-    const isValidToken = token === FIXED_API_KEY || activeTokens.has(token);
-    if (!isValidToken) {
-        console.log('❌ Invalid token:', token.substring(0, 20) + '...');
-        return res.status(401).json({
-            jsonrpc: '2.0',
-            error: { code: -32001, message: 'Unauthorized - invalid token' },
-            id: req.body?.id || null
-        });
-    }
-    
-    // Handle streaming HTTP connection setup (POST with mixed Accept headers)
-    const acceptsJson = req.headers.accept?.includes('application/json');
-    const acceptsStreaming = req.headers.accept?.includes('text/event-stream');
-    
-    if (req.method === 'POST' && acceptsJson && acceptsStreaming && req.body?.method === 'initialize') {
-        console.log('📡 Setting up MCP streaming HTTP connection (POST with mixed accept)');
-        
-        // Handle the initialize request first
-        try {
-            const response = await handleMcpMessage(req.body);
-            console.log('✅ Initialize response:', JSON.stringify(response, null, 2));
-            
-            // Return JSON response for initialize
-            return res.json(response);
-        } catch (error) {
-            console.error('❌ Initialize error:', error);
-            return res.status(500).json({
+    // Check token for non-OPTIONS requests
+    if (req.method !== 'OPTIONS') {
+        if (!token) {
+            console.log('❌ No token provided');
+            return res.status(401).json({
                 jsonrpc: '2.0',
-                error: { 
-                    code: -32603, 
-                    message: 'Internal error: ' + error.message 
-                },
+                error: { code: -32001, message: 'Unauthorized - no token' },
+                id: req.body?.id || null
+            });
+        }
+        const isValidToken = token === FIXED_API_KEY || activeTokens.has(token);
+        if (!isValidToken) {
+            console.log('❌ Invalid token:', token.substring(0, 20) + '...');
+            return res.status(401).json({
+                jsonrpc: '2.0',
+                error: { code: -32001, message: 'Unauthorized - invalid token' },
                 id: req.body?.id || null
             });
         }
     }
     
-    // Handle GET request with SSE for second connection
-    if (req.method === 'GET' && req.headers.accept?.includes('text/event-stream')) {
-        console.log('📡 Setting up MCP SSE connection (GET)');
-        
-        // Create session ID
-        const sessionIdForSSE = crypto.randomBytes(16).toString('hex');
-        
-        // Set SSE headers
-        res.writeHead(200, {
-            'Content-Type': 'text/event-stream; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-            'Connection': 'keep-alive',
-            'X-Accel-Buffering': 'no',
-            'Access-Control-Allow-Origin': '*',
-            'Mcp-Session-Id': sessionIdForSSE
-        });
-        
-        // Store session
-        sseSessions.set(sessionIdForSSE, res);
-        
-        // Send endpoint URL using proper proxy-aware base URL
-        const baseUrl = getBaseUrl(req);
-        const endpointUrl = `${baseUrl}/messages?sessionId=${sessionIdForSSE}`;
-        
-        res.write(`event: endpoint\n`);
-        res.write(`data: ${endpointUrl}\n\n`);
-        console.log('📡 MCP SSE session established:', sessionIdForSSE);
-        
-        // Do not proactively emit tools/list_changed; client will fetch after initialize
-        
-        // Keep alive
-        const keepAlive = setInterval(() => {
-            try {
-                res.write(': ping\n\n');
-                res.flushHeaders();
-            } catch {
-                clearInterval(keepAlive);
-                sseSessions.delete(sessionIdForSSE);
-            }
-        }, 15000);
-        
-        req.on('close', () => {
-            clearInterval(keepAlive);
-            sseSessions.delete(sessionIdForSSE);
-            console.log('🔴 MCP SSE session closed:', sessionIdForSSE);
-        });
-        
-        return; // Don't continue to JSON-RPC handling
-    }
-    
-    const hasSession = typeof sessionId === 'string' && sseSessions.has(sessionId);
-    if (typeof sessionId === 'string' && !hasSession) {
-        console.log('   ⚠️ Provided sessionId not found or closed:', sessionId);
-    }
-    
-    // Handle regular MCP JSON-RPC messages
-    if (req.body && req.body.jsonrpc === '2.0') {
-        try {
-            const response = await handleMcpMessage(req.body);
-            
-            // If this POST is tied to an SSE session, stream response over SSE and return 202
-            if (hasSession) {
-                const sseRes = sseSessions.get(sessionId);
-                if (sseRes) {
-                    if (response !== null) {
-                        sseRes.write(`event: message\n`);
-                        sseRes.write(`data: ${JSON.stringify(response)}\n\n`);
-                        console.log('   📤 Streamed response over SSE for id:', response.id);
-                    }
-                    // If client signaled initialized, notify tools list changed
-                    if (req.body.method === 'notifications/initialized') {
-                        const notif = { jsonrpc: '2.0', method: 'notifications/tools/list_changed' };
-                        sseRes.write(`event: message\n`);
-                        sseRes.write(`data: ${JSON.stringify(notif)}\n\n`);
-                        console.log('   📣 Emitted notifications/tools/list_changed');
-                    }
-                }
-                return res.status(202).end();
-            }
-            
-            // Fallback: HTTP response for non-SSE clients
-            if (response !== null) {
-                res.json(response);
-            } else {
-                res.status(200).end();
-            }
-        } catch (error) {
-            console.error('❌ MCP error:', error.message);
-            const errPayload = {
-                jsonrpc: '2.0',
-                error: { code: -32000, message: error.message },
-                id: req.body.id || null
-            };
-            if (hasSession) {
-                const sseRes = sseSessions.get(sessionId);
-                if (sseRes) {
-                    sseRes.write(`event: message\n`);
-                    sseRes.write(`data: ${JSON.stringify(errPayload)}\n\n`);
-                }
-                return res.status(202).end();
-            }
-            res.json(errPayload);
+    // Handle DELETE request to terminate session
+    if (req.method === 'DELETE' && sessionId) {
+        const transport = mcpTransports.get(sessionId);
+        if (transport) {
+            await transport.close();
+            mcpTransports.delete(sessionId);
+            console.log('🔴 Session terminated:', sessionId);
         }
-    } else {
-        res.status(400).json({ error: 'Expected MCP JSON-RPC 2.0 message' });
+        return res.status(204).end();
+    }
+    
+    // Check for existing session or create new one
+    let transport = sessionId ? mcpTransports.get(sessionId) : null;
+    
+    if (!transport) {
+        // Create new transport for new session
+        console.log('🆕 Creating new MCP session');
+        transport = new StreamableHTTPServerTransport({
+            endpoint: '/mcp',
+            sessionIdGenerator: () => crypto.randomBytes(16).toString('hex'),
+            onsessioninitialized: (newSessionId) => {
+                console.log('✅ Session initialized:', newSessionId);
+                mcpTransports.set(newSessionId, transport);
+            }
+        });
+        
+        // Connect transport to MCP server
+        await mcpServer.connect(transport);
+        
+        // Setup handlers after connection
+        setupHandlers();
+        
+        // Handle server close
+        transport.onclose = () => {
+            console.log('🔴 Transport closed');
+            // Find and remove this transport from the map
+            for (const [sid, t] of mcpTransports.entries()) {
+                if (t === transport) {
+                    mcpTransports.delete(sid);
+                    break;
+                }
+            }
+        };
+    }
+    
+    // Let the SDK transport handle the request
+    try {
+        await transport.handleRequest(req, res, req.body);
+    } catch (error) {
+        console.error('❌ Transport error:', error);
+        if (!res.headersSent) {
+            res.status(500).json({
+                jsonrpc: '2.0',
+                error: { 
+                    code: -32603, 
+                    message: 'Internal transport error: ' + error.message 
+                },
+                id: req.body?.id || null
+            });
+        }
     }
 });
 
